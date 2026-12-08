@@ -21,7 +21,7 @@ class TestLoadKnownEndpoints:
         conn, cursor = _conn(stored_rows=[("nHU_a", "20.0.0.1"), ("nHU_b", "20.0.0.2")])
 
         assert load_known_endpoints(conn) == {"nHU_a": "20.0.0.1", "nHU_b": "20.0.0.2"}
-        assert "FROM validator_endpoints" in cursor.execute.call_args.args[0]
+        assert "FROM validator_endpoints ORDER BY master_key" in cursor.execute.call_args.args[0]
 
     def test_returns_empty_when_nothing_is_stored(self):
         conn, _cursor = _conn()

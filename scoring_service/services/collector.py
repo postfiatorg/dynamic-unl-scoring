@@ -95,23 +95,31 @@ def check_known_endpoints_confirmed(
     """Fail collection when too few validators resolved at their known endpoint.
 
     A validator that is validating and was located in an earlier round is
-    located again in a healthy round. When most of them are not, the VHS
-    topology or the /crawl probes are broken, and scoring on that evidence
-    would flatten every diversity score. Validators that stopped validating
-    are left out, because their node is expected to be unreachable.
+    located again in a healthy round. When most of them are not, the /crawl
+    probes are broken, and scoring on that evidence would flatten every
+    diversity score. Validators that stopped validating are left out, because
+    their node is expected to be unreachable. Without agreement data they
+    cannot be told apart, and every validator with a known endpoint counts.
     """
-    expected = [
-        v
-        for v in validators
-        if v.master_key in known_endpoints and _is_validating(v)
-    ]
+    with_known_endpoint = [v for v in validators if v.master_key in known_endpoints]
+    validating = [v for v in with_known_endpoint if _is_validating(v)]
+    expected = (
+        validating
+        if len(validating) >= MIN_KNOWN_ENDPOINTS_FOR_CHECK
+        else with_known_endpoint
+    )
     if len(expected) < MIN_KNOWN_ENDPOINTS_FOR_CHECK:
+        if with_known_endpoint:
+            logger.warning(
+                "Known-endpoint check skipped — only %d validator(s) have a known endpoint",
+                len(with_known_endpoint),
+            )
         return
 
     unresolved = [v.master_key for v in expected if v.ip is None]
     if unresolved:
         logger.info(
-            "%d validating validator(s) did not resolve at their known endpoint: %s",
+            "%d validator(s) did not resolve at their known endpoint: %s",
             len(unresolved),
             unresolved,
         )
@@ -122,8 +130,8 @@ def check_known_endpoints_confirmed(
     if confirmed < required:
         raise RuntimeError(
             f"only {confirmed} of {len(expected)} validators with a known endpoint "
-            f"resolved at it, at least {required} are required; the VHS topology "
-            "or the /crawl probes are likely broken"
+            f"resolved at it, at least {required} are required; the /crawl probes "
+            "or the stored endpoints are likely broken"
         )
 
 

@@ -7,7 +7,8 @@ Everything read here is unverified: the topology is self-reported by nodes,
 and a node names its validator key without proving it. So only public IPv4
 addresses are probed, in one canonical spelling and on the peer port, every
 probe has a hard time and size limit, and a claim cannot move a validator
-away from its known endpoint.
+away from its known endpoint. Known endpoints are probed whether or not the
+topology lists them, so a broken topology cannot hide a located validator.
 """
 
 import asyncio
@@ -33,9 +34,11 @@ PROBE_DEADLINE_SECONDS = 30
 
 PROBE_CONCURRENCY = 16
 
-# Far above the size of any PostFiat network. A topology that lists more
-# addresses is not a real topology, and probing it would take hours.
-MAX_TOPOLOGY_ADDRESSES = 500
+# Far above the size of any PostFiat network. Known endpoints are probed
+# first, then topology addresses up to this total, so a topology padded with
+# fake addresses can neither stretch a round for hours nor push out the
+# validators that are already located.
+MAX_PROBED_ADDRESSES = 500
 
 # Validator master keys are about 52 base58 characters.
 MAX_VALIDATOR_KEY_LENGTH = 64
@@ -136,7 +139,10 @@ class CrawlClient:
                 PROBE_DEADLINE_SECONDS,
             )
             return None
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError) as exc:
+        except Exception as exc:
+            # This is the boundary to one arbitrary node. Whatever its answer
+            # raises (transport, TLS, encoding or parsing errors), that node
+            # is treated as unreachable and the other probes go on.
             logger.warning("Failed to probe %s — %s", url, exc)
             return None
 
@@ -179,17 +185,13 @@ class CrawlClient:
 
             return list(await asyncio.gather(*(probe(ip) for ip in addresses)))
 
-    def _collect_claims(
-        self, topology_nodes: list[dict], master_keys: set[str]
-    ) -> tuple[dict[str, list[str]], list[dict]]:
-        """Probe every public topology address once.
-
-        Returns ({master_key: [ip, ...]}, raw probe results list): the
-        addresses whose node claims each validator, in topology order.
-        """
+    @staticmethod
+    def _addresses_to_probe(
+        topology_nodes: list[dict], known_addresses: list[str]
+    ) -> list[str]:
+        """List each address to probe once: known endpoints, then the topology."""
         reported = [node.get("ip") for node in topology_nodes if node.get("ip")]
         canonical = [canonical_public_ipv4(ip) for ip in reported]
-        addresses = list(dict.fromkeys(ip for ip in canonical if ip is not None))
 
         skipped = [ip for ip, public in zip(reported, canonical) if public is None]
         if skipped:
@@ -199,12 +201,49 @@ class CrawlClient:
                 skipped[:SKIPPED_ADDRESS_LOG_EXAMPLES],
             )
 
-        if len(addresses) > MAX_TOPOLOGY_ADDRESSES:
-            raise RuntimeError(
-                f"the topology lists {len(addresses)} addresses, more than the "
-                f"{MAX_TOPOLOGY_ADDRESSES} a real network can have"
+        addresses = list(
+            dict.fromkeys([*known_addresses, *(ip for ip in canonical if ip is not None)])
+        )
+        if len(addresses) > MAX_PROBED_ADDRESSES:
+            logger.warning(
+                "%d addresses to probe, more than a real network has — probing "
+                "the known endpoints and the first topology addresses, %d in total",
+                len(addresses),
+                MAX_PROBED_ADDRESSES,
             )
+        return addresses[:MAX_PROBED_ADDRESSES]
 
+    def resolve_validators(
+        self,
+        topology_nodes: list[dict],
+        master_keys: set[str],
+        known_endpoints: dict[str, str],
+    ) -> tuple[dict[str, str], list[dict]]:
+        """Probe the known endpoints and each topology node's /crawl endpoint.
+
+        Returns (resolved map {master_key: ip}, raw probe results list).
+        Nodes that are unreachable, lack pubkey_validator, or aren't
+        validators are skipped from the resolved map but still recorded
+        in the raw probe results.
+
+        A validator with a known endpoint resolves only when that address
+        claims it; a claim from any other address is ignored. A validator
+        without one resolves when exactly one address claims it, and stays
+        unresolved when several do, because the claims cannot be told apart.
+        """
+        known_ips: dict[str, str] = {}
+        for master_key in sorted(master_keys & known_endpoints.keys()):
+            known_ip = canonical_public_ipv4(known_endpoints[master_key])
+            if known_ip is None:
+                logger.warning(
+                    "Ignoring the stored endpoint %r of validator %s — not a public IPv4 address",
+                    known_endpoints[master_key],
+                    master_key[:12] + "...",
+                )
+            else:
+                known_ips[master_key] = known_ip
+
+        addresses = self._addresses_to_probe(topology_nodes, list(known_ips.values()))
         pubkeys = asyncio.run(self._probe_addresses(addresses))
 
         claims: dict[str, list[str]] = {}
@@ -218,31 +257,9 @@ class CrawlClient:
             if pubkey and pubkey in master_keys:
                 claims.setdefault(pubkey, []).append(ip)
 
-        return claims, raw_probes
-
-    def resolve_validators(
-        self,
-        topology_nodes: list[dict],
-        master_keys: set[str],
-        known_endpoints: dict[str, str],
-    ) -> tuple[dict[str, str], list[dict]]:
-        """Probe each topology node's /crawl endpoint.
-
-        Returns (resolved map {master_key: ip}, raw probe results list).
-        Nodes that are unreachable, lack pubkey_validator, or aren't
-        validators are skipped from the resolved map but still recorded
-        in the raw probe results.
-
-        A validator with a known endpoint resolves only when that address
-        claims it; a claim from any other address is ignored. A validator
-        without one resolves when exactly one address claims it, and stays
-        unresolved when several do, because the claims cannot be told apart.
-        """
-        claims, raw_probes = self._collect_claims(topology_nodes, master_keys)
         resolved: dict[str, str] = {}
-
         for master_key, ips in claims.items():
-            known_ip = known_endpoints.get(master_key)
+            known_ip = known_ips.get(master_key)
             if known_ip is not None:
                 if known_ip in ips:
                     resolved[master_key] = known_ip
@@ -253,6 +270,11 @@ class CrawlClient:
                         ", ".join(ips),
                         known_ip,
                     )
+            elif master_key in known_endpoints:
+                logger.warning(
+                    "Validator %s left unresolved — its stored endpoint is not usable",
+                    master_key[:12] + "...",
+                )
             elif len(ips) == 1:
                 resolved[master_key] = ips[0]
             else:
@@ -266,7 +288,7 @@ class CrawlClient:
             logger.info("Resolved validator %s → %s", master_key[:12] + "...", ip)
 
         logger.info(
-            "Resolved %d/%d validator IPs from %d topology addresses probed",
+            "Resolved %d/%d validator IPs from %d addresses probed",
             len(resolved),
             len(master_keys),
             len(raw_probes),

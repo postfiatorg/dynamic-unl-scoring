@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import json
 import logging
+import ssl
 
 import httpx
 import pytest
@@ -11,7 +12,8 @@ import pytest
 from scoring_service.clients import crawl
 from scoring_service.clients.crawl import (
     MAX_CRAWL_RESPONSE_BYTES,
-    MAX_TOPOLOGY_ADDRESSES,
+    MAX_PROBED_ADDRESSES,
+    PROBE_CONCURRENCY,
     PROBE_DEADLINE_SECONDS,
     CrawlClient,
     canonical_public_ipv4,
@@ -471,17 +473,55 @@ class TestResolveValidators:
         assert raw == []
         assert requested == []
 
-    def test_fails_on_a_topology_with_more_addresses_than_a_network_can_have(self):
+    def test_caps_a_padded_topology_without_failing(self, caplog):
         nodes = [
             {"ip": f"20.0.{index // 250}.{index % 250 + 1}"}
-            for index in range(MAX_TOPOLOGY_ADDRESSES + 1)
+            for index in range(MAX_PROBED_ADDRESSES + 100)
         ]
-        client, requested = _claiming({})
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
 
-        with pytest.raises(RuntimeError, match="the topology lists 501 addresses"):
-            client.resolve_validators(nodes, MASTER_KEYS, {})
+        with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
+            result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
 
-        assert requested == []
+        assert len(requested) == MAX_PROBED_ADDRESSES
+        assert len(raw) == MAX_PROBED_ADDRESSES
+        assert result == {"nHBvalidator1": "20.0.0.1"}
+        assert "more than a real network has" in _crawl_warnings(caplog)[0].getMessage()
+
+    @pytest.mark.parametrize(
+        "error",
+        [ssl.SSLError("record layer failure"), OSError("socket closed"), RuntimeError("unexpected")],
+        ids=["tls-error", "os-error", "unexpected-error"],
+    )
+    def test_a_node_failing_in_any_way_does_not_stop_the_other_probes(self, error):
+        def handle(request):
+            if request.url.host == "20.0.0.1":
+                raise error
+            return _json_response(_crawl_response("nHBvalidator2"))
+
+        client, _requested = _offline_client(handle)
+        result, raw = client.resolve_validators(TOPOLOGY_NODES[:2], MASTER_KEYS, {})
+
+        assert result == {"nHBvalidator2": "20.0.0.2"}
+        assert raw[0]["pubkey_validator"] is None
+
+    def test_probes_several_addresses_at_once_within_the_concurrency_limit(self):
+        nodes = [{"ip": f"20.0.0.{index + 1}"} for index in range(PROBE_CONCURRENCY * 3)]
+        in_flight = 0
+        most_in_flight = 0
+
+        async def handle(request):
+            nonlocal in_flight, most_in_flight
+            in_flight += 1
+            most_in_flight = max(most_in_flight, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return _json_response(_crawl_response())
+
+        client = CrawlClient(transport=httpx.MockTransport(handle))
+        client.resolve_validators(nodes, MASTER_KEYS, {})
+
+        assert most_in_flight == PROBE_CONCURRENCY
 
     def test_mixed_topology(self):
         """Some nodes resolve, some fail, some aren't validators."""
@@ -574,6 +614,61 @@ class TestKnownEndpoints:
         )
 
         assert result == {"nHBvalidator1": "20.0.0.1"}
+
+    def test_probes_a_known_endpoint_that_the_topology_does_not_list(self):
+        client, requested = _claiming({"20.0.9.9": "nHBvalidator1"})
+
+        result, raw = client.resolve_validators(
+            TOPOLOGY_NODES[:1], MASTER_KEYS, {"nHBvalidator1": "20.0.9.9"}
+        )
+
+        assert result == {"nHBvalidator1": "20.0.9.9"}
+        assert requested[0] == f"https://20.0.9.9:{PEER_PROTOCOL_PORT}/crawl"
+        assert [entry["ip"] for entry in raw] == ["20.0.9.9", "20.0.0.1"]
+
+    def test_known_endpoints_are_probed_before_a_padded_topology_is_cut(self):
+        padding = [
+            {"ip": f"20.1.{index // 250}.{index % 250 + 1}"}
+            for index in range(MAX_PROBED_ADDRESSES + 100)
+        ]
+        client, requested = _claiming({"20.0.9.9": "nHBvalidator1"})
+
+        result, _raw = client.resolve_validators(
+            padding, MASTER_KEYS, {"nHBvalidator1": "20.0.9.9"}
+        )
+
+        assert result == {"nHBvalidator1": "20.0.9.9"}
+        assert len(requested) == MAX_PROBED_ADDRESSES
+
+    def test_only_probes_the_known_endpoints_of_validators_in_the_round(self):
+        client, requested = _claiming({})
+
+        client.resolve_validators([], MASTER_KEYS, {"nHBgone": "20.0.9.9"})
+
+        assert requested == []
+
+    def test_reads_a_stored_endpoint_in_any_spelling(self):
+        client, _requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
+        result, _raw = client.resolve_validators(
+            TOPOLOGY_NODES, MASTER_KEYS, {"nHBvalidator1": "::ffff:20.0.0.1"}
+        )
+
+        assert result == {"nHBvalidator1": "20.0.0.1"}
+
+    def test_never_probes_a_stored_endpoint_that_is_not_a_public_ipv4(self, caplog):
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
+        with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
+            result, _raw = client.resolve_validators(
+                TOPOLOGY_NODES[:1], MASTER_KEYS, {"nHBvalidator1": "10.0.0.1"}
+            )
+
+        assert result == {}
+        assert requested == [PROBE_URL]
+        assert "Ignoring the stored endpoint '10.0.0.1'" in (
+            _crawl_warnings(caplog)[0].getMessage()
+        )
 
     def test_leaves_an_unknown_validator_unresolved_when_several_addresses_claim_it(
         self, caplog

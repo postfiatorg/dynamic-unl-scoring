@@ -1,6 +1,7 @@
 """Tests for the DataCollectorService."""
 
 import json
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -155,6 +156,22 @@ class TestKnownEndpointsConfirmed:
 
         with pytest.raises(RuntimeError, match="only 0 of 10"):
             check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+    def test_counts_every_known_validator_when_agreement_data_is_missing(self):
+        validators = _profiles(resolved_count=1, total=44)
+        for validator in validators:
+            validator.agreement_24h = AgreementScore()
+
+        with pytest.raises(RuntimeError, match="only 1 of 44"):
+            check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+    def test_warns_when_skipped_although_endpoints_are_known(self, caplog):
+        validators = _profiles(resolved_count=0, total=9)
+
+        with caplog.at_level(logging.WARNING, logger="scoring_service.services.collector"):
+            check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+        assert "Known-endpoint check skipped — only 9 validator(s)" in caplog.text
 
     def test_passes_when_no_endpoint_is_known_yet(self):
         check_known_endpoints_confirmed(_profiles(resolved_count=0, total=44), {}, 0.5)

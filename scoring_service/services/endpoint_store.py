@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 def load_known_endpoints(conn) -> dict[str, str]:
     """Return the remembered address of every validator, keyed by master key."""
     cursor = conn.cursor()
-    cursor.execute("SELECT master_key, ip FROM validator_endpoints")
+    cursor.execute("SELECT master_key, ip FROM validator_endpoints ORDER BY master_key")
     known_endpoints = dict(cursor.fetchall())
     cursor.close()
     return known_endpoints
