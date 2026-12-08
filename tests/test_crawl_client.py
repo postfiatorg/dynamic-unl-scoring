@@ -1,8 +1,9 @@
 """Tests for the CrawlClient validator IP resolution."""
 
+import asyncio
+import gzip
 import json
 import logging
-from unittest.mock import patch
 
 import httpx
 import pytest
@@ -10,9 +11,10 @@ import pytest
 from scoring_service.clients import crawl
 from scoring_service.clients.crawl import (
     MAX_CRAWL_RESPONSE_BYTES,
+    MAX_TOPOLOGY_ADDRESSES,
     PROBE_DEADLINE_SECONDS,
     CrawlClient,
-    is_public_ip,
+    canonical_public_ipv4,
 )
 from scoring_service.constants import PEER_PROTOCOL_PORT
 
@@ -28,36 +30,67 @@ TOPOLOGY_NODES = [
 
 PROBE_URL = f"https://20.0.0.1:{PEER_PROTOCOL_PORT}/crawl"
 
+CRAWL_LOGGER = "scoring_service.clients.crawl"
+
 
 def _crawl_response(pubkey_validator=None):
-    """Build a mock /crawl JSON response."""
+    """Build a /crawl JSON response."""
     server = {"server_state": "full", "version": "3.0.0"}
     if pubkey_validator:
         server["pubkey_validator"] = pubkey_validator
     return {"server": server, "overlay": [], "unl": {}}
 
 
-def _offline_client(handler) -> CrawlClient:
-    """A CrawlClient whose requests are answered by ``handler``, never the network."""
-    client = CrawlClient()
-    client.close()
-    client._client = httpx.Client(transport=httpx.MockTransport(handler))
-    return client
+def _streamed_response(body: bytes, headers: dict[str, str] | None = None) -> httpx.Response:
+    """A response whose body arrives as a stream, as it does from a real node."""
+
+    async def stream():
+        yield body
+
+    return httpx.Response(200, content=stream(), headers=headers)
 
 
-def _answering(json_data) -> CrawlClient:
-    body = json.dumps(json_data).encode()
-    return _offline_client(lambda request: httpx.Response(200, content=body))
+def _json_response(body) -> httpx.Response:
+    return _streamed_response(json.dumps(body).encode())
 
 
-def _raising(error: Exception) -> CrawlClient:
-    def handle(request):
-        raise error
+def _offline_client(handler) -> tuple[CrawlClient, list[str]]:
+    """A CrawlClient answered by ``handler`` instead of the network.
 
-    return _offline_client(handle)
+    Returns the client and the list of URLs it requested. The client keeps
+    its production HTTP settings; only the transport is replaced.
+    """
+    requested: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return handler(request)
+
+    return CrawlClient(transport=httpx.MockTransport(record)), requested
 
 
-CRAWL_LOGGER = "scoring_service.clients.crawl"
+def _claiming(validators_by_ip: dict[str, str | None]) -> tuple[CrawlClient, list[str]]:
+    """A client whose node at each address claims the given validator key."""
+    return _offline_client(
+        lambda request: _json_response(
+            _crawl_response(validators_by_ip.get(request.url.host))
+        )
+    )
+
+
+def _probe(handler) -> str | None:
+    """Probe 20.0.0.1 with a client answered by ``handler``."""
+    client, _requested = _offline_client(handler)
+    _resolved, raw = client.resolve_validators(TOPOLOGY_NODES[:1], MASTER_KEYS, {})
+    return raw[0]["pubkey_validator"]
+
+
+def _crawl_warnings(caplog):
+    return [
+        r for r in caplog.records
+        if r.name == CRAWL_LOGGER and r.levelno == logging.WARNING
+    ]
+
 
 # (malformed /crawl body, field named in the warning, type named in the warning)
 MALFORMED_BODIES = [
@@ -86,20 +119,19 @@ MALFORMED_IDS = [
 ]
 
 
-def _crawl_warnings(caplog):
-    return [
-        r for r in caplog.records
-        if r.name == CRAWL_LOGGER and r.levelno == logging.WARNING
-    ]
-
-
-class TestIsPublicIp:
+class TestCanonicalPublicIpv4:
     @pytest.mark.parametrize(
-        "ip",
-        ["20.0.0.1", "8.8.8.8", "2606:4700:4700::1111", "[2606:4700:4700::1111]", "::ffff:8.8.8.8"],
+        ("ip", "canonical"),
+        [
+            ("20.0.0.1", "20.0.0.1"),
+            ("8.8.8.8", "8.8.8.8"),
+            ("::ffff:8.8.8.8", "8.8.8.8"),
+            ("::FFFF:8.8.8.8", "8.8.8.8"),
+            ("0:0:0:0:0:ffff:808:808", "8.8.8.8"),
+        ],
     )
-    def test_accepts_public_addresses(self, ip):
-        assert is_public_ip(ip) is True
+    def test_returns_one_spelling_for_every_form_of_a_public_address(self, ip, canonical):
+        assert canonical_public_ipv4(ip) == canonical
 
     @pytest.mark.parametrize(
         "ip",
@@ -115,116 +147,193 @@ class TestIsPublicIp:
             "224.0.0.1",
             "240.0.0.1",
             "255.255.255.255",
-            "ff0e::1",
-            "::",
-            "::1",
-            "fe80::1",
-            "fd00::1",
-            "2001:db8::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
-            "2002:7f00:1::1",
-            "64:ff9b::7f00:1",
         ],
     )
     def test_rejects_non_public_addresses(self, ip):
-        assert is_public_ip(ip) is False
+        assert canonical_public_ipv4(ip) is None
 
     @pytest.mark.parametrize(
         "ip",
-        ["rpc.internal.example.com", "20.0.0.1/path", "20.0.0.1:443", "127.1", "", None, 5, {"ip": "20.0.0.1"}],
+        [
+            "2606:4700:4700::1111",
+            "::1",
+            "::8.8.8.8",
+            "2002:808:808::1",
+            "64:ff9b::808:808",
+            "2606:4700::1111%x]@127.0.0.1:8080#",
+            "::ffff:8.8.8.8%eth0",
+        ],
+    )
+    def test_rejects_ipv6_addresses(self, ip):
+        assert canonical_public_ipv4(ip) is None
+
+    @pytest.mark.parametrize(
+        "ip",
+        [
+            "rpc.internal.example.com",
+            "20.0.0.1/path",
+            "20.0.0.1:443",
+            "[20.0.0.1]",
+            "20.0.0.1]",
+            " 20.0.0.1",
+            "020.0.0.1",
+            "127.1",
+            "bad\nhost",
+            "",
+            None,
+            5,
+            {"ip": "20.0.0.1"},
+        ],
     )
     def test_rejects_values_that_are_not_a_literal_ip(self, ip):
-        assert is_public_ip(ip) is False
+        assert canonical_public_ipv4(ip) is None
 
 
 class TestProbeNode:
     def test_extracts_pubkey_validator(self):
-        seen = []
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
+        _resolved, raw = client.resolve_validators(TOPOLOGY_NODES[:1], MASTER_KEYS, {})
+
+        assert raw == [{
+            "ip": "20.0.0.1",
+            "port": PEER_PROTOCOL_PORT,
+            "pubkey_validator": "nHBvalidator1",
+        }]
+        assert requested == [PROBE_URL]
+
+    def test_asks_for_an_uncompressed_body(self):
+        encodings = []
 
         def handle(request):
-            seen.append(str(request.url))
-            return httpx.Response(200, json=_crawl_response("nHBvalidator1"))
+            encodings.append(request.headers["Accept-Encoding"])
+            return _json_response(_crawl_response())
 
-        client = _offline_client(handle)
-        result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
-        assert result == "nHBvalidator1"
-        assert seen == [PROBE_URL]
+        _probe(handle)
+
+        assert encodings == ["identity"]
 
     def test_returns_none_on_missing_pubkey(self):
-        client = _answering(_crawl_response())
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+        assert _probe(lambda request: _json_response(_crawl_response())) is None
 
     def test_returns_none_on_missing_server_section(self):
-        client = _answering({"overlay": []})
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+        assert _probe(lambda request: _json_response({"overlay": []})) is None
 
     def test_returns_none_on_timeout(self):
-        client = _raising(httpx.ReadTimeout("Connection timed out"))
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+        def handle(request):
+            raise httpx.ReadTimeout("Connection timed out")
+
+        assert _probe(handle) is None
 
     def test_returns_none_on_connect_error(self):
-        client = _raising(httpx.ConnectError("Connection refused"))
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+        def handle(request):
+            raise httpx.ConnectError("Connection refused")
+
+        assert _probe(handle) is None
 
     def test_returns_none_on_error_status(self):
-        client = _offline_client(lambda request: httpx.Response(503))
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+        assert _probe(lambda request: httpx.Response(503)) is None
 
     def test_does_not_follow_a_redirect(self):
-        seen = []
-
         def handle(request):
-            seen.append(str(request.url))
             if request.url.host == "20.0.0.1":
                 return httpx.Response(
                     302, headers={"Location": "https://127.0.0.1:2559/crawl"}
                 )
-            return httpx.Response(200, json=_crawl_response("nHBvalidator1"))
+            return _json_response(_crawl_response("nHBvalidator1"))
 
-        client = _offline_client(handle)
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
-        assert seen == [PROBE_URL]
+        client, requested = _offline_client(handle)
+        _resolved, raw = client.resolve_validators(TOPOLOGY_NODES[:1], MASTER_KEYS, {})
 
-    def test_returns_none_when_the_body_exceeds_the_size_limit(self, caplog):
-        oversized = b" " * (MAX_CRAWL_RESPONSE_BYTES + 1)
-        client = _offline_client(lambda request: httpx.Response(200, content=oversized))
+        assert raw[0]["pubkey_validator"] is None
+        assert requested == [PROBE_URL]
+
+    def test_stops_reading_a_body_that_exceeds_the_size_limit(self, caplog):
+        chunk = b" " * 65536
+        sent = []
+
+        async def endless_body():
+            while True:
+                sent.append(len(chunk))
+                yield chunk
+
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
-            result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
+            result = _probe(lambda request: httpx.Response(200, content=endless_body()))
+
         assert result is None
+        assert sum(sent) <= MAX_CRAWL_RESPONSE_BYTES + 2 * len(chunk)
         assert f"larger than {MAX_CRAWL_RESPONSE_BYTES} bytes" in (
             _crawl_warnings(caplog)[0].getMessage()
         )
 
-    def test_returns_none_when_the_body_does_not_finish_within_the_deadline(
+    def test_rejects_a_compressed_body(self, caplog):
+        compressed = gzip.compress(json.dumps(_crawl_response("nHBvalidator1")).encode())
+
+        with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
+            result = _probe(
+                lambda request: _streamed_response(
+                    compressed, headers={"Content-Encoding": "gzip"}
+                )
+            )
+
+        assert result is None
+        assert "body is compressed" in _crawl_warnings(caplog)[0].getMessage()
+
+    def test_gives_up_on_a_response_that_does_not_arrive_within_the_deadline(
         self, caplog, monkeypatch
     ):
-        chunks = [b'{"server": {"pubkey_', b'validator": "nHBvalidator1"}}']
-        client = _offline_client(
-            lambda request: httpx.Response(200, content=iter(chunks))
-        )
-        clock = iter([0.0, PROBE_DEADLINE_SECONDS + 1.0])
-        monkeypatch.setattr(crawl.time, "monotonic", lambda: next(clock))
+        monkeypatch.setattr(crawl, "PROBE_DEADLINE_SECONDS", 0.05)
+
+        async def stalled_before_any_response(request):
+            await asyncio.sleep(5)
+            return _json_response(_crawl_response("nHBvalidator1"))
+
+        client = CrawlClient(transport=httpx.MockTransport(stalled_before_any_response))
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
-            result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
-        assert result is None
-        assert f"within {PROBE_DEADLINE_SECONDS} seconds" in (
-            _crawl_warnings(caplog)[0].getMessage()
-        )
+            _resolved, raw = client.resolve_validators(TOPOLOGY_NODES[:1], MASTER_KEYS, {})
+
+        assert raw[0]["pubkey_validator"] is None
+        assert "no complete response within" in _crawl_warnings(caplog)[0].getMessage()
+
+    def test_gives_up_on_a_body_that_keeps_arriving_past_the_deadline(self, monkeypatch):
+        monkeypatch.setattr(crawl, "PROBE_DEADLINE_SECONDS", 0.05)
+
+        async def slow_body():
+            while True:
+                await asyncio.sleep(0.01)
+                yield b" "
+
+        assert _probe(lambda request: httpx.Response(200, content=slow_body())) is None
 
     def test_returns_none_on_a_body_nested_too_deeply_to_parse(self):
         depth = 100_000
         nested = b"[" * depth + b"]" * depth
-        client = _offline_client(lambda request: httpx.Response(200, content=nested))
-        assert client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT) is None
+
+        assert _probe(lambda request: _streamed_response(nested)) is None
+
+    @pytest.mark.parametrize(
+        "pubkey",
+        ["nHB\u0000validator1", "\ud800", "nHB validator1", "n" * 65, "nHB-validator1"],
+        ids=["null-character", "lone-surrogate", "space", "too-long", "punctuation"],
+    )
+    def test_drops_a_pubkey_that_cannot_be_a_validator_key(self, caplog, pubkey):
+        body = json.dumps({"server": {"pubkey_validator": pubkey}}).encode()
+
+        with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
+            result = _probe(lambda request: _streamed_response(body))
+
+        assert result is None
+        assert "is not a validator key" in _crawl_warnings(caplog)[0].getMessage()
 
     @pytest.mark.parametrize(
         ("body", "field", "kind"), MALFORMED_BODIES, ids=MALFORMED_IDS
     )
     def test_returns_none_and_warns_on_malformed_body(self, caplog, body, field, kind):
-        client = _answering(body)
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
-            result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
+            result = _probe(lambda request: _json_response(body))
+
         assert result is None
         warnings = _crawl_warnings(caplog)
         assert len(warnings) == 1
@@ -240,16 +349,19 @@ class TestProbeNode:
         ids=["server-empty", "server-missing"],
     )
     def test_missing_pubkey_returns_none_without_warning(self, caplog, body):
-        client = _answering(body)
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
-            result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
+            result = _probe(lambda request: _json_response(body))
+
         assert result is None
         assert _crawl_warnings(caplog) == []
 
     def test_transport_error_keeps_existing_warning(self, caplog):
-        client = _raising(httpx.ConnectError("Connection refused"))
+        def handle(request):
+            raise httpx.ConnectError("Connection refused")
+
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
-            result = client._probe_node("20.0.0.1", PEER_PROTOCOL_PORT)
+            result = _probe(handle)
+
         assert result is None
         warnings = _crawl_warnings(caplog)
         assert len(warnings) == 1
@@ -259,96 +371,119 @@ class TestProbeNode:
 
 
 class TestResolveValidators:
-    @patch.object(CrawlClient, "_probe_node")
-    def test_resolves_matching_validators(self, mock_probe):
-        mock_probe.side_effect = ["nHBvalidator1", "nHBvalidator2", None, None]
-        client = CrawlClient()
-        result, raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
-        assert result == {"nHBvalidator1": "20.0.0.1", "nHBvalidator2": "20.0.0.2"}
-        assert len(raw) == 4
+    def test_resolves_matching_validators(self):
+        client, _requested = _claiming(
+            {"20.0.0.1": "nHBvalidator1", "20.0.0.2": "nHBvalidator2"}
+        )
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_raw_probes_capture_all_results(self, mock_probe):
-        mock_probe.side_effect = ["nHBvalidator1", None, None, None]
-        client = CrawlClient()
+        result, raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
+
+        assert result == {"nHBvalidator1": "20.0.0.1", "nHBvalidator2": "20.0.0.2"}
+        assert [entry["ip"] for entry in raw] == [
+            "20.0.0.1", "20.0.0.2", "20.0.0.3", "20.0.0.4",
+        ]
+
+    def test_raw_probes_capture_all_results(self):
+        client, _requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         _result, raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
-        assert raw[0] == {
-            "ip": "20.0.0.1",
-            "port": PEER_PROTOCOL_PORT,
-            "pubkey_validator": "nHBvalidator1",
-        }
+
+        assert raw[0]["pubkey_validator"] == "nHBvalidator1"
         assert raw[1]["pubkey_validator"] is None
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_skips_non_validators(self, mock_probe):
-        mock_probe.side_effect = ["nHBunknown_key", None, None, None]
-        client = CrawlClient()
-        result, _raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
-        assert result == {}
+    def test_skips_non_validators(self):
+        client, _requested = _claiming({"20.0.0.1": "nHBunknownkey"})
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_skips_nodes_with_null_ip(self, mock_probe):
+        result, raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
+
+        assert result == {}
+        assert raw[0]["pubkey_validator"] == "nHBunknownkey"
+
+    def test_skips_nodes_with_null_ip(self):
         nodes = [
             {"ip": None, "port": PEER_PROTOCOL_PORT, "node_public_key": "n9null"},
             {"ip": "20.0.0.1", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9node1"},
         ]
-        mock_probe.return_value = "nHBvalidator1"
-        client = CrawlClient()
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
+
         assert result == {"nHBvalidator1": "20.0.0.1"}
         assert len(raw) == 1
-        mock_probe.assert_called_once_with("20.0.0.1", PEER_PROTOCOL_PORT)
+        assert requested == [PROBE_URL]
 
     @pytest.mark.parametrize(
         "ip",
-        ["127.0.0.1", "10.0.0.1", "rpc.internal.example.com", "20.0.0.9/path", "bad\nhost"],
+        [
+            "127.0.0.1",
+            "10.0.0.1",
+            "rpc.internal.example.com",
+            "20.0.0.9/path",
+            "bad\nhost",
+            "2606:4700:4700::1111",
+            "2606:4700::1111%x]@127.0.0.1:8080#",
+        ],
     )
-    @patch.object(CrawlClient, "_probe_node")
-    def test_never_probes_an_address_that_is_not_a_public_ip(self, mock_probe, ip):
+    def test_never_probes_an_address_that_is_not_a_public_ipv4(self, ip):
         nodes = [
             {"ip": ip, "port": PEER_PROTOCOL_PORT, "node_public_key": "n9bad"},
             {"ip": "20.0.0.1", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9node1"},
         ]
-        mock_probe.return_value = "nHBvalidator1"
-        client = CrawlClient()
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
+
         assert result == {"nHBvalidator1": "20.0.0.1"}
         assert [entry["ip"] for entry in raw] == ["20.0.0.1"]
-        mock_probe.assert_called_once_with("20.0.0.1", PEER_PROTOCOL_PORT)
+        assert requested == [PROBE_URL]
 
     @pytest.mark.parametrize("port", [None, 443, 5005, "6006"])
-    @patch.object(CrawlClient, "_probe_node")
-    def test_always_probes_the_peer_port(self, mock_probe, port):
+    def test_always_probes_the_peer_port(self, port):
         nodes = [{"ip": "20.0.0.1", "port": port, "node_public_key": "n9node1"}]
-        mock_probe.return_value = "nHBvalidator1"
-        client = CrawlClient()
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         _result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
-        mock_probe.assert_called_once_with("20.0.0.1", PEER_PROTOCOL_PORT)
+
+        assert requested == [PROBE_URL]
         assert raw[0]["port"] == PEER_PROTOCOL_PORT
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_probes_an_address_once_when_several_nodes_share_it(self, mock_probe):
+    def test_probes_an_address_once_however_it_is_spelled(self):
         nodes = [
-            {"ip": "20.0.0.1", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9a"},
-            {"ip": "20.0.0.1", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9b"},
+            {"ip": "20.0.0.1", "node_public_key": "n9a"},
+            {"ip": "20.0.0.1", "node_public_key": "n9b"},
+            {"ip": "::ffff:20.0.0.1", "node_public_key": "n9c"},
+            {"ip": "0:0:0:0:0:ffff:1400:1", "node_public_key": "n9d"},
         ]
-        mock_probe.return_value = "nHBvalidator1"
-        client = CrawlClient()
-        result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
-        assert result == {"nHBvalidator1": "20.0.0.1"}
-        assert len(raw) == 1
-        mock_probe.assert_called_once()
+        client, requested = _claiming({"20.0.0.1": "nHBvalidator1"})
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_returns_empty_for_empty_topology(self, mock_probe):
-        client = CrawlClient()
+        result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
+
+        assert requested == [PROBE_URL]
+        assert result == {"nHBvalidator1": "20.0.0.1"}
+        assert [entry["ip"] for entry in raw] == ["20.0.0.1"]
+
+    def test_returns_empty_for_empty_topology(self):
+        client, requested = _claiming({})
+
         result, raw = client.resolve_validators([], MASTER_KEYS, {})
+
         assert result == {}
         assert raw == []
-        mock_probe.assert_not_called()
+        assert requested == []
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_mixed_topology(self, mock_probe):
+    def test_fails_on_a_topology_with_more_addresses_than_a_network_can_have(self):
+        nodes = [
+            {"ip": f"20.0.{index // 250}.{index % 250 + 1}"}
+            for index in range(MAX_TOPOLOGY_ADDRESSES + 1)
+        ]
+        client, requested = _claiming({})
+
+        with pytest.raises(RuntimeError, match="the topology lists 501 addresses"):
+            client.resolve_validators(nodes, MASTER_KEYS, {})
+
+        assert requested == []
+
+    def test_mixed_topology(self):
         """Some nodes resolve, some fail, some aren't validators."""
         nodes = [
             {"ip": "20.0.0.1", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9a"},
@@ -357,15 +492,20 @@ class TestResolveValidators:
             {"ip": "20.0.0.4", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9d"},
             {"ip": "20.0.0.5", "port": PEER_PROTOCOL_PORT, "node_public_key": "n9e"},
         ]
-        mock_probe.side_effect = [
-            "nHBvalidator1",    # matches
-            None,               # unreachable
-            # null IP skipped
-            "nHBunknown",       # not a validator
-            "nHBvalidator3",    # matches
-        ]
-        client = CrawlClient()
+
+        def handle(request):
+            if request.url.host == "20.0.0.2":
+                raise httpx.ConnectError("Connection refused")
+            claims = {
+                "20.0.0.1": "nHBvalidator1",
+                "20.0.0.4": "nHBunknown",
+                "20.0.0.5": "nHBvalidator3",
+            }
+            return _json_response(_crawl_response(claims[request.url.host]))
+
+        client, _requested = _offline_client(handle)
         result, raw = client.resolve_validators(nodes, MASTER_KEYS, {})
+
         assert result == {"nHBvalidator1": "20.0.0.1", "nHBvalidator3": "20.0.0.5"}
         assert len(raw) == 4
 
@@ -375,13 +515,13 @@ class TestResolveValidators:
     def test_malformed_node_does_not_stop_next_node(self, caplog, body, field, kind):
         """A bad /crawl body from one peer is skipped; the next peer still resolves."""
         bodies = {"20.0.0.1": body, "20.0.0.2": _crawl_response("nHBvalidator2")}
-        client = _offline_client(
-            lambda request: httpx.Response(
-                200, content=json.dumps(bodies[request.url.host]).encode()
-            )
+        client, _requested = _offline_client(
+            lambda request: _json_response(bodies[request.url.host])
         )
+
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
             result, raw = client.resolve_validators(TOPOLOGY_NODES[:2], MASTER_KEYS, {})
+
         assert result == {"nHBvalidator2": "20.0.0.2"}
         assert raw[0]["pubkey_validator"] is None
         assert raw[1]["pubkey_validator"] == "nHBvalidator2"
@@ -393,90 +533,68 @@ class TestResolveValidators:
 class TestKnownEndpoints:
     """A validator with a known endpoint cannot be moved by another address's claim."""
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_resolves_at_the_known_endpoint_when_it_claims_the_validator(self, mock_probe):
-        mock_probe.side_effect = ["nHBvalidator1", None, None, None]
-        client = CrawlClient()
+    def test_resolves_at_the_known_endpoint_when_it_claims_the_validator(self):
+        client, _requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         result, _raw = client.resolve_validators(
             TOPOLOGY_NODES, MASTER_KEYS, {"nHBvalidator1": "20.0.0.1"}
         )
+
         assert result == {"nHBvalidator1": "20.0.0.1"}
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_ignores_a_claim_from_another_address(self, mock_probe, caplog):
-        mock_probe.side_effect = [None, "nHBvalidator1", None, None]
-        client = CrawlClient()
+    def test_ignores_a_claim_from_another_address(self, caplog):
+        client, _requested = _claiming({"20.0.0.2": "nHBvalidator1"})
+
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
             result, raw = client.resolve_validators(
                 TOPOLOGY_NODES, MASTER_KEYS, {"nHBvalidator1": "20.0.0.1"}
             )
+
         assert result == {}
         assert raw[1]["pubkey_validator"] == "nHBvalidator1"
         assert "its known endpoint is 20.0.0.1" in _crawl_warnings(caplog)[0].getMessage()
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_keeps_the_known_endpoint_when_another_address_also_claims(self, mock_probe):
-        mock_probe.side_effect = ["nHBvalidator1", "nHBvalidator1", None, None]
-        client = CrawlClient()
+    def test_keeps_the_known_endpoint_when_another_address_also_claims(self):
+        client, _requested = _claiming(
+            {"20.0.0.1": "nHBvalidator1", "20.0.0.2": "nHBvalidator1"}
+        )
+
         result, _raw = client.resolve_validators(
             TOPOLOGY_NODES, MASTER_KEYS, {"nHBvalidator1": "20.0.0.2"}
         )
+
         assert result == {"nHBvalidator1": "20.0.0.2"}
 
-    @patch.object(CrawlClient, "_probe_node")
+    def test_resolves_at_the_known_endpoint_when_the_topology_spells_it_differently(self):
+        nodes = [{"ip": "::ffff:20.0.0.1", "node_public_key": "n9node1"}]
+        client, _requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
+        result, _raw = client.resolve_validators(
+            nodes, MASTER_KEYS, {"nHBvalidator1": "20.0.0.1"}
+        )
+
+        assert result == {"nHBvalidator1": "20.0.0.1"}
+
     def test_leaves_an_unknown_validator_unresolved_when_several_addresses_claim_it(
-        self, mock_probe, caplog
+        self, caplog
     ):
-        mock_probe.side_effect = ["nHBvalidator1", "nHBvalidator1", "nHBvalidator2", None]
-        client = CrawlClient()
+        client, _requested = _claiming({
+            "20.0.0.1": "nHBvalidator1",
+            "20.0.0.2": "nHBvalidator1",
+            "20.0.0.3": "nHBvalidator2",
+        })
+
         with caplog.at_level(logging.WARNING, logger=CRAWL_LOGGER):
             result, _raw = client.resolve_validators(TOPOLOGY_NODES, MASTER_KEYS, {})
+
         assert result == {"nHBvalidator2": "20.0.0.3"}
         assert "claimed by several addresses" in _crawl_warnings(caplog)[0].getMessage()
 
-    @patch.object(CrawlClient, "_probe_node")
-    def test_a_known_endpoint_of_another_validator_does_not_affect_resolution(self, mock_probe):
-        mock_probe.side_effect = ["nHBvalidator1", None, None, None]
-        client = CrawlClient()
+    def test_a_known_endpoint_of_another_validator_does_not_affect_resolution(self):
+        client, _requested = _claiming({"20.0.0.1": "nHBvalidator1"})
+
         result, _raw = client.resolve_validators(
             TOPOLOGY_NODES, MASTER_KEYS, {"nHBvalidator2": "20.0.0.9"}
         )
+
         assert result == {"nHBvalidator1": "20.0.0.1"}
-
-
-class TestRealUrlParsing:
-    """Exercise HTTPX URL parsing with an offline transport."""
-
-    def test_mixed_ipv6_ipv4_topology_preserves_original_ips(self):
-        seen = []
-
-        def handle(request):
-            seen.append(str(request.url))
-            key = "nHBvalidator1" if request.url.host == "2606:4700::1111" else "nHBvalidator2"
-            return httpx.Response(200, json=_crawl_response(key))
-
-        client = _offline_client(handle)
-        try:
-            result, raw = client.resolve_validators([
-                {"ip": "2606:4700::1111", "port": 2559},
-                {"ip": "20.0.0.1", "port": 2559},
-            ], MASTER_KEYS, {})
-        finally:
-            client.close()
-        assert seen == ["https://[2606:4700::1111]:2559/crawl", "https://20.0.0.1:2559/crawl"]
-        assert result == {"nHBvalidator1": "2606:4700::1111", "nHBvalidator2": "20.0.0.1"}
-        assert [entry["ip"] for entry in raw] == ["2606:4700::1111", "20.0.0.1"]
-
-    def test_already_bracketed_ipv6_is_not_double_wrapped(self):
-        seen = []
-
-        def handle(request):
-            seen.append(str(request.url))
-            return httpx.Response(200, json=_crawl_response("nHBvalidator1"))
-
-        client = _offline_client(handle)
-        try:
-            assert client._probe_node("[2606:4700::1111]", 51235) == "nHBvalidator1"
-        finally:
-            client.close()
-        assert seen == ["https://[2606:4700::1111]:51235/crawl"]

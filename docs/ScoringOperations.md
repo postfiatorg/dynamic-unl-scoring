@@ -356,7 +356,7 @@ Common failure points:
 - **GitHub Pages push failure** — the `VL_DISTRIBUTED` stage retries transient 5xx, network errors, and SHA conflicts with exponential backoff (4xx including rate limits fail fast). Persistent failure points: expired or revoked `GITHUB_PAGES_TOKEN`, SHA conflict with a concurrent commit to the repo, or 4xx from invalid repo/branch/path configuration. Check the service logs for the Contents API response body, then verify the PAT is current under the `postfiat-scoring-bot` account's fine-grained token list. The round fails before the on-chain memo is submitted, so no transaction is spent on a failed Pages publish.
 - **On-chain memo failure** — check wallet balance (`server_info` on the RPC node) and memo destination account reserve (needs 10+ PFT).
 - **VHS returns no data** — check VHS crawler is running: `ssh root@<VHS_HOST> "docker logs vhs-crawler 2>&1 | tail -20"`.
-- **Too few known endpoints resolved** — the error reads `COLLECTING: only N of M validators with a known endpoint resolved at it`. Most validators that were located in earlier rounds could not be located now, so the VHS topology or the `/crawl` probes are broken; scoring on that evidence would give nearly every validator the unknown-endpoint diversity score. Check `https://vhs.<env>.postfiat.org/v1/network/topology/nodes` (real node keys, public IPs, a plausible count) and the VHS crawler log, fix the cause, then trigger the round again with `reanchor=false`. See Known Validator Endpoints.
+- **Too few known endpoints resolved, or too many topology addresses** — the error reads `COLLECTING: only N of M validators with a known endpoint resolved at it` or `COLLECTING: the topology lists N addresses`. Most validators that were located in earlier rounds could not be located now, or the topology is far larger than the network, so the VHS topology or the `/crawl` probes are broken; scoring on that evidence would give nearly every validator the unknown-endpoint diversity score. Check `https://vhs.<env>.postfiat.org/v1/network/topology/nodes` (real node keys, public IPs, a plausible count), the VHS crawler log, and the failed round's `vhs_topology` and `crawl_probes` rows in `raw_evidence`; fix the cause, then trigger the round again with `reanchor=false`. See Known Validator Endpoints.
 
 Failures before `VL_SIGNED` do not consume VL sequence numbers. Failures after `VL_SIGNED` may already have confirmed a sequence number, even if later GitHub Pages or on-chain publication fails.
 
@@ -410,21 +410,21 @@ The `refresh-asn-table.yml` workflow runs on the first of every month (and on de
 
 ## Known Validator Endpoints
 
-A node's `/crawl` page names its validator key without proving it, so any node can claim any validator. The collector therefore remembers the address each validator was first resolved at in the `validator_endpoints` table and applies three rules when it resolves endpoints:
+A node's `/crawl` page names its validator key without proving it, so any node can claim any validator. The collector therefore remembers the address each validator was first resolved at in the `validator_endpoints` table and applies these rules when it resolves endpoints:
 
 - A validator with a stored address resolves only when that address claims it. A claim from any other address is ignored, and the validator is unresolved for the round if its stored address does not claim it.
 - A validator without a stored address resolves when exactly one address claims it; a public round then stores that address. When several addresses claim it, it stays unresolved and nothing is stored.
-- Only literal public IPs from the topology are probed, always on the peer port, each address once, with a 1 MB and 30 second limit per probe.
+- Only public IPv4 addresses from the topology are probed, in one canonical spelling, always on the peer port, each address once and 16 at a time. A probe has a 30 second wall-clock limit and reads at most 1 MB of uncompressed body; redirects are not followed. A topology that lists more than 500 addresses fails collection.
 
 Dry-runs read the table but never write to it.
 
-Collection fails when fewer than `ENDPOINT_CONFIRMATION_MIN_RATIO` (default `0.5`) of the round's validators with a stored address resolved at it. `0` disables the check; use that only for a round where a mass move is expected and confirmed.
+Collection fails when fewer than `ENDPOINT_CONFIRMATION_MIN_RATIO` (default `0.5`) of the validators that have a stored address and validated in the last 24 hours resolved at it. The check applies once at least 10 such validators exist, so a small network is not failed by one closed peer port. The round's raw evidence is archived before the check, so a failed round keeps the topology and probe results it saw. `0` disables the check; use that only for a round where a mass move is expected and confirmed. The default lives in the code: to change it, add `ENDPOINT_CONFIRMATION_MIN_RATIO` to the `.env` block of the deploy workflow, next to `MINIMUM_SAFE_VERSION`.
 
-A validator that really moves to a new address is unresolved until its row is corrected. Delete the row and the next public round stores the address it then resolves at:
+Two limits remain. The first address that alone claims a validator without a stored address is trusted, so an empty table gives no protection: seed it before the first public round of a new environment. And a validator that really moves is unresolved until its row is corrected. Delete the row and the next public round stores the address it then resolves at:
 
 ```bash
 # List the stored endpoints
-ssh root@<SCORING_HOST_IP> "docker exec dynamic-unl-scoring-postgres-1 psql -U postgres -d dynamic_unl_scoring -c \"SELECT master_key, ip, learned_round, updated_at FROM validator_endpoints ORDER BY master_key\""
+ssh root@<SCORING_HOST_IP> "docker exec dynamic-unl-scoring-postgres-1 psql -U postgres -d dynamic_unl_scoring -c \"SELECT master_key, ip, learned_round, created_at FROM validator_endpoints ORDER BY master_key\""
 
 # Forget one validator's endpoint after a confirmed move
 ssh root@<SCORING_HOST_IP> "docker exec dynamic-unl-scoring-postgres-1 psql -U postgres -d dynamic_unl_scoring -c \"DELETE FROM validator_endpoints WHERE master_key = '<MASTER_KEY>'\""
@@ -432,7 +432,7 @@ ssh root@<SCORING_HOST_IP> "docker exec dynamic-unl-scoring-postgres-1 psql -U p
 
 Before deleting, confirm the move: the old address is gone from the topology, and only the new address claims the validator in the latest round's `crawl_probes` evidence.
 
-To start from a round whose evidence is known to be clean, copy that round's resolved addresses into the table. Stored addresses are never replaced:
+To seed the table from a round whose evidence is known to be clean, copy that round's resolved addresses into it. Stored addresses are never replaced:
 
 ```sql
 INSERT INTO validator_endpoints (master_key, ip, learned_round)

@@ -4,15 +4,16 @@ Probes each topology node's /crawl endpoint on port 2559 to extract
 pubkey_validator, mapping validator master keys to their IP addresses.
 
 Everything read here is unverified: the topology is self-reported by nodes,
-and a node names its validator key without proving it. So only public IP
-addresses on the peer port are probed, a probe has a size and a time limit,
-and a claim cannot move a validator away from its known endpoint.
+and a node names its validator key without proving it. So only public IPv4
+addresses are probed, in one canonical spelling and on the peer port, every
+probe has a hard time and size limit, and a claim cannot move a validator
+away from its known endpoint.
 """
 
+import asyncio
 import ipaddress
 import json
 import logging
-import time
 from typing import Optional
 
 import httpx
@@ -25,12 +26,21 @@ logger = logging.getLogger(__name__)
 # A /crawl body lists a node's peers and stays far below this size.
 MAX_CRAWL_RESPONSE_BYTES = 1024 * 1024
 
-# Total time allowed for one probe. The HTTP timeout only limits the wait for
-# the next chunk, so on its own it never ends a body sent a few bytes at a time.
+# Wall-clock limit for one probe, from connecting to the last body byte. The
+# HTTP timeout only limits the wait for the next bytes, so on its own it never
+# ends a response sent a few bytes at a time.
 PROBE_DEADLINE_SECONDS = 30
 
-# NAT64 addresses carry an IPv4 address inside a prefix that is itself public.
-NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+PROBE_CONCURRENCY = 16
+
+# Far above the size of any PostFiat network. A topology that lists more
+# addresses is not a real topology, and probing it would take hours.
+MAX_TOPOLOGY_ADDRESSES = 500
+
+# Validator master keys are about 52 base58 characters.
+MAX_VALIDATOR_KEY_LENGTH = 64
+
+SKIPPED_ADDRESS_LOG_EXAMPLES = 5
 
 
 def _malformed(url: str, field: str, value: object, expected: str) -> None:
@@ -46,87 +56,128 @@ def _malformed(url: str, field: str, value: object, expected: str) -> None:
     return None
 
 
-def is_public_ip(ip: object) -> bool:
-    """Whether a topology address is a literal IP on the public internet.
+def canonical_public_ipv4(ip: object) -> Optional[str]:
+    """Return a topology address as a dotted public IPv4 address, or None.
 
+    PostFiat nodes are reached over IPv4. The address is returned in its one
+    canonical spelling, with an IPv4-mapped IPv6 address unwrapped, so every
+    spelling of an address is probed, compared and stored as the same value.
     A hostname is rejected because what it resolves to is not known here, and
     a loopback, private or otherwise reserved address because it would point
     the probe at this host or its own network.
     """
     if not isinstance(ip, str):
-        return False
+        return None
     try:
-        address = ipaddress.ip_address(ip.removeprefix("[").removesuffix("]"))
+        address = ipaddress.ip_address(ip)
     except ValueError:
-        return False
+        return None
     if isinstance(address, ipaddress.IPv6Address):
-        if address.ipv4_mapped:
-            address = address.ipv4_mapped
-        elif address.sixtofour or address.teredo or address in NAT64_NETWORK:
-            # These forms embed an IPv4 address that is not checked here.
-            return False
+        if address.ipv4_mapped is None or address.scope_id is not None:
+            return None
+        address = address.ipv4_mapped
     # is_global alone still accepts multicast addresses.
-    return address.is_global and not address.is_multicast
+    if not address.is_global or address.is_multicast:
+        return None
+    return str(address)
 
 
 class CrawlClient:
     """Resolves validator IPs by probing topology nodes' /crawl endpoints."""
 
-    def __init__(self):
-        self._client = httpx.Client(
+    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None):
+        self._transport = transport
+
+    def _new_http_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
             timeout=settings.http_request_timeout,
             verify=False,
+            # A redirect would send the probe to a host the probed node chose.
+            follow_redirects=False,
+            # The size limit is applied to the bytes on the wire, so a
+            # compressed body is not accepted.
+            headers={"Accept-Encoding": "identity"},
+            transport=self._transport,
         )
 
-    def close(self):
-        self._client.close()
-
-    def _fetch_crawl_body(self, url: str) -> object:
-        """Read a /crawl body within the size and time limits and parse it."""
-        deadline = time.monotonic() + PROBE_DEADLINE_SECONDS
+    @staticmethod
+    async def _fetch_crawl_body(client: httpx.AsyncClient, url: str) -> object:
+        """Read a /crawl body within the size limit and parse it."""
         body = bytearray()
-        with self._client.stream("GET", url) as response:
+        async with client.stream("GET", url) as response:
             response.raise_for_status()
-            for chunk in response.iter_bytes():
+            if response.headers.get("Content-Encoding", "identity") != "identity":
+                raise ValueError("body is compressed")
+            async for chunk in response.aiter_raw():
                 body.extend(chunk)
                 if len(body) > MAX_CRAWL_RESPONSE_BYTES:
                     raise ValueError(
                         f"body is larger than {MAX_CRAWL_RESPONSE_BYTES} bytes"
                     )
-                if time.monotonic() > deadline:
-                    raise ValueError(
-                        f"body did not finish within {PROBE_DEADLINE_SECONDS} seconds"
-                    )
         return json.loads(body)
 
-    def _probe_node(self, ip: str, port: int) -> Optional[str]:
+    async def _probe_node(self, client: httpx.AsyncClient, ip: str) -> Optional[str]:
         """Probe a single node's /crawl endpoint. Returns pubkey_validator or None.
 
         The body comes from an arbitrary peer, so a non-object body, a
         non-object "server" section, or a pubkey_validator that is present
-        but not a non-empty string is logged and treated as no pubkey
-        instead of raising and aborting the rest of the crawl.
+        but not a plausible key is logged and treated as no pubkey instead of
+        raising and aborting the rest of the crawl.
         """
-        host = f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
-        url = f"https://{host}:{port}/crawl"
+        url = f"https://{ip}:{PEER_PROTOCOL_PORT}/crawl"
         try:
-            data = self._fetch_crawl_body(url)
-            if not isinstance(data, dict):
-                return _malformed(url, "body", data, "an object")
-            server = data.get("server", {})
-            if not isinstance(server, dict):
-                return _malformed(url, "server", server, "an object")
-            if "pubkey_validator" not in server:
-                return None
-            pubkey = server["pubkey_validator"]
-            if not isinstance(pubkey, str) or not pubkey:
-                return _malformed(
-                    url, "server.pubkey_validator", pubkey, "a non-empty string"
-                )
-            return pubkey
+            data = await asyncio.wait_for(
+                self._fetch_crawl_body(client, url), PROBE_DEADLINE_SECONDS
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Failed to probe %s — no complete response within %d seconds",
+                url,
+                PROBE_DEADLINE_SECONDS,
+            )
+            return None
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError) as exc:
             logger.warning("Failed to probe %s — %s", url, exc)
             return None
+
+        if not isinstance(data, dict):
+            return _malformed(url, "body", data, "an object")
+        server = data.get("server", {})
+        if not isinstance(server, dict):
+            return _malformed(url, "server", server, "an object")
+        if "pubkey_validator" not in server:
+            return None
+        pubkey = server["pubkey_validator"]
+        if not isinstance(pubkey, str) or not pubkey:
+            return _malformed(
+                url, "server.pubkey_validator", pubkey, "a non-empty string"
+            )
+        if (
+            len(pubkey) > MAX_VALIDATOR_KEY_LENGTH
+            or not pubkey.isascii()
+            or not pubkey.isalnum()
+        ):
+            # The value is archived as evidence, so anything that cannot be a
+            # key is dropped here instead of reaching the database.
+            logger.warning(
+                "Ignoring malformed /crawl response from %s — "
+                "server.pubkey_validator is not a validator key",
+                url,
+            )
+            return None
+        return pubkey
+
+    async def _probe_addresses(self, addresses: list[str]) -> list[Optional[str]]:
+        """Probe every address, a bounded number at a time, keeping their order."""
+        slots = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+        async with self._new_http_client() as client:
+
+            async def probe(ip: str) -> Optional[str]:
+                async with slots:
+                    return await self._probe_node(client, ip)
+
+            return list(await asyncio.gather(*(probe(ip) for ip in addresses)))
 
     def _collect_claims(
         self, topology_nodes: list[dict], master_keys: set[str]
@@ -134,31 +185,36 @@ class CrawlClient:
         """Probe every public topology address once.
 
         Returns ({master_key: [ip, ...]}, raw probe results list): the
-        addresses whose node claims each validator, in probe order.
+        addresses whose node claims each validator, in topology order.
         """
+        reported = [node.get("ip") for node in topology_nodes if node.get("ip")]
+        canonical = [canonical_public_ipv4(ip) for ip in reported]
+        addresses = list(dict.fromkeys(ip for ip in canonical if ip is not None))
+
+        skipped = [ip for ip, public in zip(reported, canonical) if public is None]
+        if skipped:
+            logger.warning(
+                "Skipping %d topology address(es) that are not public IPv4, e.g. %r",
+                len(skipped),
+                skipped[:SKIPPED_ADDRESS_LOG_EXAMPLES],
+            )
+
+        if len(addresses) > MAX_TOPOLOGY_ADDRESSES:
+            raise RuntimeError(
+                f"the topology lists {len(addresses)} addresses, more than the "
+                f"{MAX_TOPOLOGY_ADDRESSES} a real network can have"
+            )
+
+        pubkeys = asyncio.run(self._probe_addresses(addresses))
+
         claims: dict[str, list[str]] = {}
         raw_probes: list[dict] = []
-        probed: set[str] = set()
-
-        for node in topology_nodes:
-            ip = node.get("ip")
-            if not ip:
-                continue
-            if not is_public_ip(ip):
-                logger.warning("Skipping topology address %r — not a public IP", ip)
-                continue
-            if ip in probed:
-                continue
-
-            probed.add(ip)
-            pubkey = self._probe_node(ip, PEER_PROTOCOL_PORT)
-
+        for ip, pubkey in zip(addresses, pubkeys):
             raw_probes.append({
                 "ip": ip,
                 "port": PEER_PROTOCOL_PORT,
                 "pubkey_validator": pubkey,
             })
-
             if pubkey and pubkey in master_keys:
                 claims.setdefault(pubkey, []).append(ip)
 

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scoring_service.models import ValidatorProfile
+from scoring_service.models import AgreementScore, ValidatorProfile
 from scoring_service.server_version import ServerVersion
 from scoring_service.services.collector import (
     DataCollectorService,
@@ -75,59 +75,94 @@ def _collector_resolving(resolved: dict[str, str], validators=None):
 
 
 def _profiles(resolved_count: int, total: int) -> list[ValidatorProfile]:
+    """Validating validators, the first ``resolved_count`` of them resolved."""
     return [
         ValidatorProfile(
             master_key=f"nHB{index}",
             signing_key=f"n9{index}",
+            agreement_24h=AgreementScore(score=0.999),
             ip=f"20.0.0.{index}" if index < resolved_count else None,
         )
         for index in range(total)
     ]
 
 
+def _known(validators: list[ValidatorProfile]) -> dict[str, str]:
+    return {v.master_key: f"20.0.0.{index}" for index, v in enumerate(validators)}
+
+
 class TestKnownEndpointsConfirmed:
     def test_fails_when_too_few_known_validators_resolved(self):
         validators = _profiles(resolved_count=1, total=44)
-        known = {v.master_key: f"20.0.0.{i}" for i, v in enumerate(validators)}
 
         with pytest.raises(RuntimeError) as error:
-            check_known_endpoints_confirmed(validators, known, 0.5)
+            check_known_endpoints_confirmed(validators, _known(validators), 0.5)
 
         assert "only 1 of 44 validators with a known endpoint" in str(error.value)
         assert "at least 22 are required" in str(error.value)
 
     def test_passes_when_exactly_the_required_share_resolved(self):
-        validators = _profiles(resolved_count=2, total=4)
-        known = {v.master_key: "20.0.0.9" for v in validators}
+        validators = _profiles(resolved_count=10, total=20)
 
-        check_known_endpoints_confirmed(validators, known, 0.5)
+        check_known_endpoints_confirmed(validators, _known(validators), 0.5)
 
     def test_rounds_the_required_count_up(self):
-        validators = _profiles(resolved_count=2, total=5)
-        known = {v.master_key: "20.0.0.9" for v in validators}
+        validators = _profiles(resolved_count=10, total=21)
 
-        with pytest.raises(RuntimeError, match="at least 3 are required"):
-            check_known_endpoints_confirmed(validators, known, 0.5)
+        with pytest.raises(RuntimeError, match="at least 11 are required"):
+            check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+    def test_reads_the_ratio_as_the_decimal_it_was_written_as(self):
+        # 0.28 * 25 is 7.000000000000001 in floating point, which must not
+        # turn the 7 validators required into 8.
+        validators = _profiles(resolved_count=7, total=25)
+
+        check_known_endpoints_confirmed(validators, _known(validators), 0.28)
+
+    def test_applies_the_configured_ratio(self):
+        validators = _profiles(resolved_count=15, total=20)
+
+        with pytest.raises(RuntimeError, match="at least 16 are required"):
+            check_known_endpoints_confirmed(validators, _known(validators), 0.8)
 
     def test_counts_only_validators_with_a_known_endpoint(self):
-        validators = _profiles(resolved_count=1, total=10)
-
-        check_known_endpoints_confirmed(validators, {"nHB0": "20.0.0.0"}, 0.5)
-
-    def test_ignores_known_endpoints_of_validators_outside_the_round(self):
-        validators = _profiles(resolved_count=1, total=1)
-        known = {"nHB0": "20.0.0.0", "nHBgone1": "20.0.0.7", "nHBgone2": "20.0.0.8"}
+        validators = _profiles(resolved_count=10, total=40)
+        known = _known(validators[:12])
 
         check_known_endpoints_confirmed(validators, known, 0.5)
 
+    def test_leaves_out_known_validators_that_stopped_validating(self):
+        validators = _profiles(resolved_count=10, total=40)
+        for offline in validators[20:]:
+            offline.agreement_24h = AgreementScore(score=0.0)
+        validators[19].agreement_24h = AgreementScore()
+
+        check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+    def test_ignores_known_endpoints_of_validators_outside_the_round(self):
+        validators = _profiles(resolved_count=10, total=10)
+        known = _known(validators) | {f"nHBgone{i}": "20.0.1.1" for i in range(30)}
+
+        check_known_endpoints_confirmed(validators, known, 0.5)
+
+    def test_is_skipped_while_too_few_endpoints_are_known_to_judge(self):
+        validators = _profiles(resolved_count=0, total=9)
+
+        check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
+    def test_applies_from_the_smallest_meaningful_sample(self):
+        validators = _profiles(resolved_count=0, total=10)
+
+        with pytest.raises(RuntimeError, match="only 0 of 10"):
+            check_known_endpoints_confirmed(validators, _known(validators), 0.5)
+
     def test_passes_when_no_endpoint_is_known_yet(self):
-        check_known_endpoints_confirmed(_profiles(resolved_count=0, total=5), {}, 0.5)
+        check_known_endpoints_confirmed(_profiles(resolved_count=0, total=44), {}, 0.5)
 
     def test_a_zero_ratio_disables_the_check(self):
-        validators = _profiles(resolved_count=0, total=5)
-        known = {v.master_key: "20.0.0.9" for v in validators}
+        validators = _profiles(resolved_count=0, total=44)
 
-        check_known_endpoints_confirmed(validators, known, 0)
+        check_known_endpoints_confirmed(validators, _known(validators), 0)
 
 
 class TestKnownEndpointsInCollection:
@@ -138,6 +173,18 @@ class TestKnownEndpointsInCollection:
         service, mock_crawl = _collector_resolving({"nHBval1": "20.0.0.1"})
 
         service.collect(round_number=7, network="testnet")
+
+        mock_crawl.resolve_validators.assert_called_once_with(
+            TOPOLOGY_PARSED, {"nHBval1", "nHBval2"}, {"nHBval1": "20.0.0.1"}
+        )
+
+    @patch("scoring_service.services.collector.get_db")
+    def test_dry_run_resolves_against_the_known_endpoints_too(self, mock_get_db, known_endpoints):
+        mock_get_db.return_value = MagicMock()
+        known_endpoints["nHBval1"] = "20.0.0.1"
+        service, mock_crawl = _collector_resolving({"nHBval1": "20.0.0.1"})
+
+        service.collect_dry_run(dry_run_id=101, network="testnet")
 
         mock_crawl.resolve_validators.assert_called_once_with(
             TOPOLOGY_PARSED, {"nHBval1", "nHBval2"}, {"nHBval1": "20.0.0.1"}
@@ -159,6 +206,22 @@ class TestKnownEndpointsInCollection:
 
         mock_remember.assert_called_once_with(mock_conn, {"nHBval2": "20.0.0.2"}, 7)
 
+    @patch("scoring_service.services.collector.get_db")
+    def test_remembered_endpoints_are_committed(self, mock_get_db):
+        mock_conn = MagicMock()
+        mock_cursor = MagicMock()
+        mock_conn.cursor.return_value = mock_cursor
+        mock_get_db.return_value = mock_conn
+        service, _crawl = _collector_resolving({"nHBval1": "20.0.0.1"})
+
+        service.collect(round_number=7, network="testnet")
+
+        calls = [name for name, _args, _kwargs in mock_conn.mock_calls]
+        executed = [c.args[0] for c in mock_cursor.execute.call_args_list]
+        assert "INSERT INTO validator_endpoints" in executed[-1]
+        assert calls[-2:] == ["commit", "close"]
+        assert calls.count("commit") == 2
+
     @patch("scoring_service.services.collector.remember_endpoints")
     @patch("scoring_service.services.collector.get_db")
     def test_dry_run_does_not_remember_endpoints(self, mock_get_db, mock_remember):
@@ -169,22 +232,41 @@ class TestKnownEndpointsInCollection:
 
         mock_remember.assert_not_called()
 
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["public-round", "dry-run"])
     @patch("scoring_service.services.collector.remember_endpoints")
     @patch("scoring_service.services.collector.get_db")
-    def test_fails_and_stores_nothing_when_known_validators_do_not_resolve(
-        self, mock_get_db, mock_remember, known_endpoints
+    def test_fails_after_archiving_the_evidence_when_known_validators_do_not_resolve(
+        self, mock_get_db, mock_remember, known_endpoints, dry_run
     ):
         mock_conn = MagicMock()
         mock_get_db.return_value = mock_conn
-        known_endpoints.update({"nHBval1": "20.0.0.1", "nHBval2": "20.0.0.2"})
-        service, _crawl = _collector_resolving({})
+        validators = _profiles(resolved_count=0, total=12)
+        known_endpoints.update(_known(validators))
+        service, _crawl = _collector_resolving({}, validators=validators)
 
-        with pytest.raises(RuntimeError, match="only 0 of 2 validators"):
-            service.collect(round_number=7, network="testnet")
+        with pytest.raises(RuntimeError, match="only 0 of 12 validators"):
+            if dry_run:
+                service.collect_dry_run(dry_run_id=101, network="testnet")
+            else:
+                service.collect(round_number=7, network="testnet")
 
         mock_remember.assert_not_called()
-        mock_conn.commit.assert_not_called()
-        mock_conn.rollback.assert_called_once()
+        mock_conn.commit.assert_called_once()
+
+    @patch("scoring_service.services.collector.settings")
+    @patch("scoring_service.services.collector.get_db")
+    def test_uses_the_configured_minimum_ratio(self, mock_get_db, mock_settings, known_endpoints):
+        mock_get_db.return_value = MagicMock()
+        mock_settings.excluded_validator_server_version_set = frozenset()
+        mock_settings.minimum_safe_server_version = None
+        mock_settings.endpoint_confirmation_min_ratio = 0.9
+        validators = _profiles(resolved_count=0, total=10)
+        known_endpoints.update(_known(validators))
+        resolved = {v.master_key: f"20.0.0.{i}" for i, v in enumerate(validators[:8])}
+        service, _crawl = _collector_resolving(resolved, validators=validators)
+
+        with pytest.raises(RuntimeError, match="only 8 of 10 .* at least 9 are required"):
+            service.collect(round_number=7, network="testnet")
 
 
 class TestValidatorEligibility:
@@ -332,7 +414,8 @@ class TestCollect:
         mock_crawl.resolve_validators.assert_called_once()
         mock_asn.enrich_validators.assert_called_once_with(validators)
         mock_geoip.enrich_validators.assert_called_once_with(validators)
-        mock_conn.commit.assert_called_once()
+        # The evidence is committed first, the newly resolved endpoint after it.
+        assert mock_conn.commit.call_count == 2
         mock_conn.close.assert_called_once()
 
     @patch("scoring_service.services.collector.get_db")

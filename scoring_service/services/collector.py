@@ -9,6 +9,7 @@ import json
 import logging
 import math
 from datetime import datetime, timezone
+from fractions import Fraction
 
 from scoring_service.clients.asn import ASNClient
 from scoring_service.clients.crawl import CrawlClient
@@ -25,6 +26,10 @@ from scoring_service.services.endpoint_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The known-endpoint check needs a meaningful sample: with only a few stored
+# endpoints, one validator closing its peer port would fail a round.
+MIN_KNOWN_ENDPOINTS_FOR_CHECK = 10
 
 SOURCES = {
     "vhs_validators": True,
@@ -77,6 +82,11 @@ def check_minimum_safe_version(
     return sum(validator.fails_minimum_safe_version for validator in validators)
 
 
+def _is_validating(validator: ValidatorProfile) -> bool:
+    """Whether the validator took part in consensus during the last 24 hours."""
+    return (validator.agreement_24h.score or 0) > 0
+
+
 def check_known_endpoints_confirmed(
     validators: list[ValidatorProfile],
     known_endpoints: dict[str, str],
@@ -84,16 +94,31 @@ def check_known_endpoints_confirmed(
 ) -> None:
     """Fail collection when too few validators resolved at their known endpoint.
 
-    Validators that resolved in earlier rounds resolve again in a healthy
-    round. When most of them do not, the VHS topology or the /crawl probes are
-    broken, and scoring on that evidence would flatten every diversity score.
+    A validator that is validating and was located in an earlier round is
+    located again in a healthy round. When most of them are not, the VHS
+    topology or the /crawl probes are broken, and scoring on that evidence
+    would flatten every diversity score. Validators that stopped validating
+    are left out, because their node is expected to be unreachable.
     """
-    expected = [v for v in validators if v.master_key in known_endpoints]
-    if not expected:
+    expected = [
+        v
+        for v in validators
+        if v.master_key in known_endpoints and _is_validating(v)
+    ]
+    if len(expected) < MIN_KNOWN_ENDPOINTS_FOR_CHECK:
         return
 
-    confirmed = sum(1 for v in expected if v.ip is not None)
-    required = math.ceil(len(expected) * minimum_ratio)
+    unresolved = [v.master_key for v in expected if v.ip is None]
+    if unresolved:
+        logger.info(
+            "%d validating validator(s) did not resolve at their known endpoint: %s",
+            len(unresolved),
+            unresolved,
+        )
+
+    confirmed = len(expected) - len(unresolved)
+    # The ratio is read as the decimal it was written as, so 0.28 of 25 is 7.
+    required = math.ceil(Fraction(str(minimum_ratio)) * len(expected))
     if confirmed < required:
         raise RuntimeError(
             f"only {confirmed} of {len(expected)} validators with a known endpoint "
@@ -210,20 +235,6 @@ class DataCollectorService:
             for validator in validators:
                 validator.ip = resolved_ips.get(validator.master_key)
 
-            check_known_endpoints_confirmed(
-                validators, known_endpoints, settings.endpoint_confirmation_min_ratio
-            )
-            if remember_new_endpoints:
-                remember_endpoints(
-                    connection,
-                    {
-                        master_key: ip
-                        for master_key, ip in resolved_ips.items()
-                        if master_key not in known_endpoints
-                    },
-                    identifier,
-                )
-
             if raw_probes:
                 save_raw_evidence(
                     connection, identifier, "crawl_probes",
@@ -251,6 +262,23 @@ class DataCollectorService:
 
             connection.commit()
             logger.info("Raw evidence archived for %s %d", log_context, identifier)
+
+            # The evidence is committed before this check, so a round that
+            # fails it keeps what it saw.
+            check_known_endpoints_confirmed(
+                validators, known_endpoints, settings.endpoint_confirmation_min_ratio
+            )
+            if remember_new_endpoints:
+                remember_endpoints(
+                    connection,
+                    {
+                        master_key: ip
+                        for master_key, ip in resolved_ips.items()
+                        if master_key not in known_endpoints
+                    },
+                    identifier,
+                )
+                connection.commit()
 
         except Exception:
             connection.rollback()

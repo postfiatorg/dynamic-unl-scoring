@@ -7,6 +7,5 @@ CREATE TABLE IF NOT EXISTS validator_endpoints (
     master_key TEXT PRIMARY KEY,
     ip TEXT NOT NULL,
     learned_round INTEGER,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
