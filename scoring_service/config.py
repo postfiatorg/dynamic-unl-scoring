@@ -224,6 +224,16 @@ class Settings(BaseSettings):
             "Empty disables the rule"
         ),
     )
+    endpoint_confirmation_min_ratio: float = Field(
+        default=0.5,
+        ge=0,
+        le=1,
+        description=(
+            "Share of the validators with a known endpoint that must resolve at it "
+            "for collection to pass; below it the round fails instead of scoring on "
+            "a broken topology. 0 disables the check"
+        ),
+    )
 
     # -------------------------------------------------------------------------
     # Round Announcement (commit-reveal windows)
