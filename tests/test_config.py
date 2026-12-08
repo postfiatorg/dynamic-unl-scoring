@@ -17,6 +17,17 @@ def test_vl_effective_lookahead_hours_allows_zero():
     assert settings.vl_effective_lookahead_hours == 0
 
 
+def test_endpoint_confirmation_min_ratio_defaults_to_half():
+    assert Settings(_env_file=None).endpoint_confirmation_min_ratio == 0.5
+
+
+@pytest.mark.parametrize("ratio", [-0.1, 1.1])
+def test_endpoint_confirmation_min_ratio_rejects_values_outside_zero_to_one(ratio):
+    # A ratio above 1 could never be met and would fail every round.
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, endpoint_confirmation_min_ratio=ratio)
+
+
 def test_scoring_defaults_use_qwen36_contract():
     settings = Settings(_env_file=None)
 

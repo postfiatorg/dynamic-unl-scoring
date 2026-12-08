@@ -11,6 +11,7 @@ from scoring_service.services.collector import (
     DataCollectorService,
     _content_hash,
     _filter_eligible_validators,
+    check_known_endpoints_confirmed,
     check_minimum_safe_version,
 )
 
@@ -36,6 +37,154 @@ TOPOLOGY_PARSED = [{"ip": "10.0.0.1", "port": 2559, "node_public_key": "n9node1"
 CRAWL_RAW = [{"ip": "10.0.0.1", "port": 2559, "pubkey_validator": "nHBval1"}]
 ASN_RAW = {"10.0.0.1": {"asn": 20473, "as_name": "Choopa, LLC"}}
 GEOIP_RAW = {"10.0.0.1": {"country": "United States"}}
+
+
+@pytest.fixture(autouse=True)
+def known_endpoints():
+    """The stored validator endpoints the collector loads; empty unless a test fills it."""
+    endpoints: dict[str, str] = {}
+    with patch(
+        "scoring_service.services.collector.load_known_endpoints",
+        return_value=endpoints,
+    ):
+        yield endpoints
+
+
+def _collector_resolving(resolved: dict[str, str], validators=None):
+    """A collector whose crawl client resolves exactly ``resolved``."""
+    mock_vhs = MagicMock()
+    mock_vhs.fetch_validators.return_value = (validators or _make_validators(), VHS_RAW)
+    mock_vhs.fetch_topology.return_value = (TOPOLOGY_PARSED, TOPOLOGY_RAW)
+
+    mock_crawl = MagicMock()
+    mock_crawl.resolve_validators.return_value = (resolved, CRAWL_RAW)
+
+    mock_asn = MagicMock()
+    mock_asn.enrich_validators.return_value = ASN_RAW
+
+    mock_geoip = MagicMock()
+    mock_geoip.enrich_validators.return_value = GEOIP_RAW
+
+    service = DataCollectorService(
+        vhs_client=mock_vhs,
+        crawl_client=mock_crawl,
+        asn_client=mock_asn,
+        geoip_client=mock_geoip,
+    )
+    return service, mock_crawl
+
+
+def _profiles(resolved_count: int, total: int) -> list[ValidatorProfile]:
+    return [
+        ValidatorProfile(
+            master_key=f"nHB{index}",
+            signing_key=f"n9{index}",
+            ip=f"20.0.0.{index}" if index < resolved_count else None,
+        )
+        for index in range(total)
+    ]
+
+
+class TestKnownEndpointsConfirmed:
+    def test_fails_when_too_few_known_validators_resolved(self):
+        validators = _profiles(resolved_count=1, total=44)
+        known = {v.master_key: f"20.0.0.{i}" for i, v in enumerate(validators)}
+
+        with pytest.raises(RuntimeError) as error:
+            check_known_endpoints_confirmed(validators, known, 0.5)
+
+        assert "only 1 of 44 validators with a known endpoint" in str(error.value)
+        assert "at least 22 are required" in str(error.value)
+
+    def test_passes_when_exactly_the_required_share_resolved(self):
+        validators = _profiles(resolved_count=2, total=4)
+        known = {v.master_key: "20.0.0.9" for v in validators}
+
+        check_known_endpoints_confirmed(validators, known, 0.5)
+
+    def test_rounds_the_required_count_up(self):
+        validators = _profiles(resolved_count=2, total=5)
+        known = {v.master_key: "20.0.0.9" for v in validators}
+
+        with pytest.raises(RuntimeError, match="at least 3 are required"):
+            check_known_endpoints_confirmed(validators, known, 0.5)
+
+    def test_counts_only_validators_with_a_known_endpoint(self):
+        validators = _profiles(resolved_count=1, total=10)
+
+        check_known_endpoints_confirmed(validators, {"nHB0": "20.0.0.0"}, 0.5)
+
+    def test_ignores_known_endpoints_of_validators_outside_the_round(self):
+        validators = _profiles(resolved_count=1, total=1)
+        known = {"nHB0": "20.0.0.0", "nHBgone1": "20.0.0.7", "nHBgone2": "20.0.0.8"}
+
+        check_known_endpoints_confirmed(validators, known, 0.5)
+
+    def test_passes_when_no_endpoint_is_known_yet(self):
+        check_known_endpoints_confirmed(_profiles(resolved_count=0, total=5), {}, 0.5)
+
+    def test_a_zero_ratio_disables_the_check(self):
+        validators = _profiles(resolved_count=0, total=5)
+        known = {v.master_key: "20.0.0.9" for v in validators}
+
+        check_known_endpoints_confirmed(validators, known, 0)
+
+
+class TestKnownEndpointsInCollection:
+    @patch("scoring_service.services.collector.get_db")
+    def test_hands_the_known_endpoints_to_the_crawl_client(self, mock_get_db, known_endpoints):
+        mock_get_db.return_value = MagicMock()
+        known_endpoints["nHBval1"] = "20.0.0.1"
+        service, mock_crawl = _collector_resolving({"nHBval1": "20.0.0.1"})
+
+        service.collect(round_number=7, network="testnet")
+
+        mock_crawl.resolve_validators.assert_called_once_with(
+            TOPOLOGY_PARSED, {"nHBval1", "nHBval2"}, {"nHBval1": "20.0.0.1"}
+        )
+
+    @patch("scoring_service.services.collector.remember_endpoints")
+    @patch("scoring_service.services.collector.get_db")
+    def test_public_round_remembers_only_newly_resolved_endpoints(
+        self, mock_get_db, mock_remember, known_endpoints
+    ):
+        mock_conn = MagicMock()
+        mock_get_db.return_value = mock_conn
+        known_endpoints["nHBval1"] = "20.0.0.1"
+        service, _crawl = _collector_resolving(
+            {"nHBval1": "20.0.0.1", "nHBval2": "20.0.0.2"}
+        )
+
+        service.collect(round_number=7, network="testnet")
+
+        mock_remember.assert_called_once_with(mock_conn, {"nHBval2": "20.0.0.2"}, 7)
+
+    @patch("scoring_service.services.collector.remember_endpoints")
+    @patch("scoring_service.services.collector.get_db")
+    def test_dry_run_does_not_remember_endpoints(self, mock_get_db, mock_remember):
+        mock_get_db.return_value = MagicMock()
+        service, _crawl = _collector_resolving({"nHBval1": "20.0.0.1"})
+
+        service.collect_dry_run(dry_run_id=101, network="testnet")
+
+        mock_remember.assert_not_called()
+
+    @patch("scoring_service.services.collector.remember_endpoints")
+    @patch("scoring_service.services.collector.get_db")
+    def test_fails_and_stores_nothing_when_known_validators_do_not_resolve(
+        self, mock_get_db, mock_remember, known_endpoints
+    ):
+        mock_conn = MagicMock()
+        mock_get_db.return_value = mock_conn
+        known_endpoints.update({"nHBval1": "20.0.0.1", "nHBval2": "20.0.0.2"})
+        service, _crawl = _collector_resolving({})
+
+        with pytest.raises(RuntimeError, match="only 0 of 2 validators"):
+            service.collect(round_number=7, network="testnet")
+
+        mock_remember.assert_not_called()
+        mock_conn.commit.assert_not_called()
+        mock_conn.rollback.assert_called_once()
 
 
 class TestValidatorEligibility:
@@ -258,6 +407,7 @@ class TestCollect:
         mock_crawl.resolve_validators.assert_called_once_with(
             TOPOLOGY_PARSED,
             {"nHBcurrent", "nHBmissing", "nHBmalformed"},
+            {},
         )
         mock_asn.enrich_validators.assert_called_once_with(snapshot.validators)
         mock_geoip.enrich_validators.assert_called_once_with(snapshot.validators)
